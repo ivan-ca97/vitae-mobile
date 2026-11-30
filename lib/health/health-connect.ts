@@ -241,7 +241,20 @@ function durationSeconds(start: string, end: string): number | null {
 }
 
 // ─────────────────────────── Lectura ───────────────────────────
-async function readAll(recordType: string, startTime: string, endTime: string): Promise<any[]> {
+// Un rango que no se pudo leer porque contiene un registro invalido.
+export interface SkippedRange {
+  recordType: string;
+  startTime: string;
+  endTime: string;
+}
+
+// Health Connect rechaza la pagina entera si algun registro tiene inicio igual a fin
+// (lo valida al convertirlo, con este mensaje). Partiendo el rango se aisla ese
+// registro y se pierde a lo sumo lo que empieza y termina en ese minuto.
+const INVALID_RECORD = /startTime must be before endTime/i;
+const MIN_SPLIT_MS = 60 * 1000;
+
+async function readPages(recordType: string, startTime: string, endTime: string): Promise<any[]> {
   const out: any[] = [];
   let pageToken: string | undefined;
   do {
@@ -256,6 +269,47 @@ async function readAll(recordType: string, startTime: string, endTime: string): 
   return out;
 }
 
+async function readSplitting(
+  recordType: string,
+  start: number,
+  end: number,
+  skipped: SkippedRange[]
+): Promise<any[]> {
+  const startTime = new Date(start).toISOString();
+  const endTime = new Date(end).toISOString();
+  try {
+    return await readPages(recordType, startTime, endTime);
+  } catch (e: any) {
+    if (!INVALID_RECORD.test(String(e?.message ?? e))) throw e;
+    if (end - start <= MIN_SPLIT_MS) {
+      skipped.push({ recordType, startTime, endTime });
+      return [];
+    }
+    const middle = start + Math.floor((end - start) / 2);
+    const first = await readSplitting(recordType, start, middle, skipped);
+    const second = await readSplitting(recordType, middle, end, skipped);
+    return [...first, ...second];
+  }
+}
+
+// Los registros que cruzan el corte entre dos rangos vienen en ambos.
+async function readAll(
+  recordType: string,
+  startTime: string,
+  endTime: string,
+  skipped: SkippedRange[]
+): Promise<any[]> {
+  const records = await readSplitting(recordType, Date.parse(startTime), Date.parse(endTime), skipped);
+  const seen = new Set<string>();
+  return records.filter((r) => {
+    const id = r.metadata?.id;
+    if (!id) return true;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
 /**
  * Lee todos los tipos en la ventana [startTime, endTime] (ISO) y arma el payload
  * exacto que espera el backend, ademas de devolver los registros crudos para debug.
@@ -264,13 +318,19 @@ export async function readWindow(
   startTime: string,
   endTime: string,
   appVersion: string
-): Promise<{ raw: RawRecords; payload: HealthPayload; stepsDebug: StepsOriginInfo }> {
+): Promise<{
+  raw: RawRecords;
+  payload: HealthPayload;
+  stepsDebug: StepsOriginInfo;
+  skipped: SkippedRange[];
+}> {
+  const skipped: SkippedRange[] = [];
   const [weight, exercise, steps, sleep, heartRate] = await Promise.all([
-    readAll("Weight", startTime, endTime),
-    readAll("ExerciseSession", startTime, endTime),
-    readAll("Steps", startTime, endTime),
-    readAll("SleepSession", startTime, endTime),
-    readAll("HeartRate", startTime, endTime),
+    readAll("Weight", startTime, endTime, skipped),
+    readAll("ExerciseSession", startTime, endTime, skipped),
+    readAll("Steps", startTime, endTime, skipped),
+    readAll("SleepSession", startTime, endTime, skipped),
+    readAll("HeartRate", startTime, endTime, skipped),
   ]);
 
   // Total de pasos segun el agregado nativo de HC (ground truth, deduplicado por
@@ -365,5 +425,6 @@ export async function readWindow(
       aggregateTotal: stepsAggregateTotal,
       dailySource: prefOrigin,
     },
+    skipped,
   };
 }

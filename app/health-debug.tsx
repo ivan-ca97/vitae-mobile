@@ -121,6 +121,9 @@ export default function HealthDebugScreen() {
         `readWindow ${days}d → W:${p.weight.length} E:${p.exercise_sessions.length} ` +
           `S:${p.steps.length} Sl:${p.sleep.length} HR:${p.heart_rate.length}`
       );
+      for (const range of r.skipped) {
+        addLog(`Registro invalido omitido: ${range.recordType} ${range.startTime} → ${range.endTime}`);
+      }
     } catch (e: any) {
       addLog(`ERROR readWindow: ${e?.message ?? e}`);
     } finally {
